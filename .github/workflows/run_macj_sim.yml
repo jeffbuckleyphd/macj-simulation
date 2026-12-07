@@ -1,0 +1,180 @@
+name: mACJ Production Simulation (Balanced 150-Shard Matrix + Verification & Figures)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_type:
+        description: "Run pilot_2_shards first to confirm exact GitHub 4-core runner timing, then full_150_shards"
+        required: true
+        default: "pilot_2_shards"
+        type: choice
+        options:
+          - pilot_2_shards
+          - full_150_shards
+      n_shards:
+        description: "Total balanced shards (150 recommended: ~1.7 hrs/shard on 4 cores; snake-balanced across all heavy cells)"
+        required: true
+        default: "150"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    name: Prepare Balanced Shard Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      shards_json: ${{ steps.gen.outputs.shards_json }}
+      n_shards: ${{ steps.gen.outputs.n_shards }}
+    steps:
+      - name: Generate matrix specification
+        id: gen
+        shell: bash
+        run: |
+          RUN_TYPE="${{ inputs.run_type }}"
+          N_SHARDS="${{ inputs.n_shards }}"
+          if [ "$RUN_TYPE" = "pilot_2_shards" ]; then
+            echo "shards_json=[1,${N_SHARDS}]" >> "$GITHUB_OUTPUT"
+            echo "n_shards=${N_SHARDS}" >> "$GITHUB_OUTPUT"
+          else
+            JSON=$(python3 -c "import json; print(json.dumps(list(range(1, int('${N_SHARDS}') + 1))))")
+            echo "shards_json=${JSON}" >> "$GITHUB_OUTPUT"
+            echo "n_shards=${N_SHARDS}" >> "$GITHUB_OUTPUT"
+          fi
+
+  run_shards:
+    name: Shard ${{ matrix.shard }} / ${{ needs.prepare.outputs.n_shards }}
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        shard: ${{ fromJSON(needs.prepare.outputs.shards_json) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries for igraph and sirt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libglpk-dev libxml2-dev libgmp-dev
+
+      - name: Setup R (pinned 4.4.2 with Posit binary packages)
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.2'
+          use-public-rspm: true
+
+      - name: Cache R worker packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.R_LIBS_USER }}
+          key: macj-prod-worker-${{ runner.os }}-4.4.2-sirt-igraph-dplyr-tidyr
+
+      - name: Install R worker packages
+        shell: Rscript {0}
+        run: |
+          pkgs <- c("sirt", "igraph", "dplyr", "tidyr")
+          need <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(need) > 0L) install.packages(need)
+
+      - name: Execute balanced production shard
+        run: |
+          Rscript macj_simulation.R \
+            --shard=${{ matrix.shard }} \
+            --n-shards=${{ needs.prepare.outputs.n_shards }} \
+            --cores=4
+
+      - name: Upload verified shard artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macj-shard-${{ matrix.shard }}
+          path: macj_sim_results/shards/shard_*.rds
+          if-no-files-found: error
+          retention-days: 30
+
+  merge_and_analyse:
+    name: Strict Verification, Uncertainty Checks & Full Figure Suite
+    needs: [prepare, run_shards]
+    if: ${{ inputs.run_type == 'full_150_shards' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system libraries for graphics, pandoc, and zip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            libglpk-dev libxml2-dev libgmp-dev \
+            libfontconfig1-dev libharfbuzz-dev libfribidi-dev \
+            libfreetype6-dev libpng-dev libtiff5-dev libjpeg-dev \
+            libcairo2-dev pandoc zip
+
+      - name: Setup R (pinned 4.4.2)
+        uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: '4.4.2'
+          use-public-rspm: true
+
+      - name: Install R analysis, plotting, and APA table packages
+        shell: Rscript {0}
+        run: |
+          pkgs <- c("sirt", "igraph", "dplyr", "tidyr", "ggplot2", "scales", "patchwork", "gt", "rmarkdown")
+          need <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+          if (length(need) > 0L) install.packages(need)
+
+      - name: Download all 150 shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: macj-shard-*
+          path: macj_sim_results/shards
+          merge-multiple: true
+
+      - name: Verify completeness, package versions, and numerical integrity; merge shards
+        run: |
+          Rscript macj_simulation.R --merge-only --n-shards=${{ needs.prepare.outputs.n_shards }}
+
+      - name: Preserve verified raw and summarised data BEFORE downstream plotting
+        uses: actions/upload-artifact@v4
+        with:
+          name: macj-VERIFIED-DATA-ONLY
+          path: |
+            macj_sim_results/raw_results.rds
+            macj_sim_results/eval_results.rds
+            macj_sim_results/calib_stats.rds
+            macj_sim_results/merge_manifest.rds
+            macj_sim_results/summary.csv
+            macj_sim_results/paired_comparisons.csv
+            macj_sim_results/null_cutoffs.csv
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Run joint calibration and evaluation panel bootstrap checks (2,000 draws)
+        run: |
+          Rscript macj_uncertainty_checks.R
+
+      - name: Generate full manuscript, ERC, slide, plain-English figures, and APA tables
+        run: |
+          Rscript make_macj_figures.R
+
+      - name: Package complete final archive
+        run: |
+          cd macj_sim_results
+          zip -r ../macj_PRODUCTION_FINAL_RESULTS.zip \
+            raw_results.rds eval_results.rds calib_stats.rds merge_manifest.rds \
+            summary.csv paired_comparisons.csv null_cutoffs.csv \
+            uncertainty_checks \
+            figures_accessible figures_manuscript figures_slides figures_erc tables
+
+      - name: Upload complete final results archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: macj-PRODUCTION-FINAL-RESULTS
+          path: macj_PRODUCTION_FINAL_RESULTS.zip
+          if-no-files-found: error
+          retention-days: 90

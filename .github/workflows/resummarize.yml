@@ -15,7 +15,7 @@ jobs:
 
       - name: Install R packages
         run: |
-          Rscript -e 'install.packages(c("sirt", "igraph", "dplyr", "tidyr", "ggplot2", "officer", "flextable"), repos = "https://cloud.r-project.org")'
+          Rscript -e 'install.packages(c("sirt", "igraph", "dplyr", "tidyr", "ggplot2", "patchwork", "scales", "ggrepel", "officer", "flextable", "gt"), repos = "https://cloud.r-project.org")'
 
       - name: Download raw_results from Release
         env:

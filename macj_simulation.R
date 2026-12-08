@@ -30,12 +30,13 @@ suppressPackageStartupMessages({
 ##### 2. Parse arguments and freeze study settings #####
 
 parse_cli_args <- function(args) {
-  out <- list(shard = NULL, n_shards = NULL, cores = NULL, merge_only = FALSE)
+  out <- list(shard = NULL, n_shards = NULL, cores = NULL, merge_only = FALSE, summarize_only = FALSE)
   for (a in args) {
-    if (grepl("^--shard=", a))        out$shard      <- as.integer(sub("^--shard=", "", a))
-    if (grepl("^--n-shards=", a))     out$n_shards   <- as.integer(sub("^--n-shards=", "", a))
-    if (grepl("^--cores=", a))        out$cores      <- as.integer(sub("^--cores=", "", a))
-    if (identical(a, "--merge-only")) out$merge_only <- TRUE
+    if (grepl("^--shard=", a))            out$shard          <- as.integer(sub("^--shard=", "", a))
+    if (grepl("^--n-shards=", a))         out$n_shards       <- as.integer(sub("^--n-shards=", "", a))
+    if (grepl("^--cores=", a))            out$cores          <- as.integer(sub("^--cores=", "", a))
+    if (identical(a, "--merge-only"))     out$merge_only     <- TRUE
+    if (identical(a, "--summarize-only")) out$summarize_only <- TRUE
   }
   out
 }
@@ -2153,9 +2154,9 @@ calibrate_and_summarize <- function(raw_df) {
       # Structural recovery and lower-tail collapse rates
       pooled_weaker_r    = round(safe_mean(pooled_weaker_r), 3),
       contrast_r         = round(safe_mean(contrast_r), 3),
-      min_subspace_cos   = round(safe_mean(min_subspace_cos), 3),
       subspace_median    = round(safe_quant(min_subspace_cos, 0.50), 3),
       subspace_p10       = round(safe_quant(min_subspace_cos, 0.10), 3),
+      min_subspace_cos   = round(safe_mean(min_subspace_cos), 3),
       severe_fail_30_pct = if (any(!is.na(severe_fail_30))) round(100 * safe_mean(severe_fail_30), 1) else NA_real_,
       severe_fail_50_pct = if (any(!is.na(severe_fail_50))) round(100 * safe_mean(severe_fail_50), 1) else NA_real_,
       
@@ -2179,6 +2180,14 @@ calibrate_and_summarize <- function(raw_df) {
       conv_s3_pct        = round(100 * safe_mean(conv_s3), 1),
       .groups = "drop"
     )
+  
+  # Earlier version of code had dplyr issue, this is just to catch issue if occurs again.
+  md_rows <- summary_df$true_dim > 1L
+  stopifnot(
+    "Bug: subspace_p10 collapsed to mean"    = !all(summary_df$subspace_p10[md_rows] == summary_df$min_subspace_cos[md_rows]),
+    "Bug: subspace_median collapsed to mean" = !all(summary_df$subspace_median[md_rows] == summary_df$min_subspace_cos[md_rows])
+  )
+                           
   write.csv(summary_df, file.path(OUT_DIR, "summary.csv"), row.names = FALSE)
   
   paired_df <- compute_paired_contrasts(eval_df)
@@ -2191,7 +2200,10 @@ calibrate_and_summarize <- function(raw_df) {
 
 ##### 11. Entrypoint #####
 
-if (isTRUE(CLI$merge_only)) {
+if (isTRUE(CLI$summarize_only)) {
+  raw_results <- readRDS(file.path(OUT_DIR, "raw_results.rds"))
+  calibrate_and_summarize(raw_results)
+} else if (isTRUE(CLI$merge_only)) {
   raw_results <- merge_shards(expected_n_shards = CLI$n_shards)
   calibrate_and_summarize(raw_results)
 } else if (!is.null(CLI$shard) && !is.null(CLI$n_shards)) {

@@ -1,0 +1,42 @@
+name: Re-summarize mACJ Results
+
+on:
+  workflow_dispatch:
+
+jobs:
+  resummarize:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+
+      - name: Install R packages
+        run: |
+          Rscript -e 'install.packages(c("sirt", "igraph", "dplyr", "tidyr", "ggplot2", "officer", "flextable"), repos = "https://cloud.r-project.org")'
+
+      - name: Download raw_results from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p macj_sim_results
+          gh release download temp-raw-data -D macj_sim_results
+          if [ -f macj_sim_results/raw_results.zip ]; then
+            unzip -o macj_sim_results/raw_results.zip -d macj_sim_results
+          fi
+
+      - name: Re-run calibration and summary
+        run: Rscript macj_simulation.R --summarize-only
+
+      - name: Rebuild uncertainty checks and figures
+        run: |
+          if [ -f macj_uncertainty_checks.R ]; then Rscript macj_uncertainty_checks.R; fi
+          if [ -f make_macj_figures.R ]; then Rscript make_macj_figures.R; fi
+
+      - name: Upload rebuilt results
+        uses: actions/upload-artifact@v4
+        with:
+          name: macj-rebuilt-results
+          path: macj_sim_results/
